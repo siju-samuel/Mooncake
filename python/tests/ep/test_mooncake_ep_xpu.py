@@ -12,6 +12,7 @@ import argparse
 import os
 import random
 import sys
+import weakref
 
 import torch
 import torch.distributed as dist
@@ -374,6 +375,75 @@ def check_reused_src_info(buffer, group, rank, world, args):
     _check_identity_combine(b, out_b, "dispatch held alongside it")
 
 
+def check_hook_buffer_lifetime(buffer, group, rank, world, args):
+    """A deferred receive reads its buffers after dispatch and combine have
+    returned, so whatever they hand back has to keep those buffers alive. The
+    kernels also write into active_ranks when a peer times out, and the wrapper
+    allocates that one itself when the caller passes none, so nothing else can
+    hold it. Keeping only the hook, as callers do, must be enough."""
+    device = torch.device("xpu", torch.xpu.current_device())
+    n = args.max_tokens
+    x = torch.randn((n, args.hidden), device=device).to(torch.bfloat16)
+    idx = _route(n, args.num_experts, args.num_topk, 0, device)
+    w = torch.rand((n, args.num_topk), device=device)
+
+    born = []
+    cls = type(buffer)
+    original = cls._active_ranks_tensor
+
+    def spy(self, *, device, dtype):
+        tensor = original(self, device=device, dtype=dtype)
+        born.append((tensor.data_ptr(), weakref.ref(tensor)))
+        return tensor
+
+    cls._active_ranks_tensor = spy
+    try:
+        recv, _, handle, event, hook = buffer.dispatch(
+            x,
+            idx,
+            None,
+            args.max_tokens,
+            args.num_experts,
+            args.timeout_us,
+            use_fp8=False,
+            async_finish=False,
+            return_recv_hook=True,
+            topk_weights=w,
+        )
+        del event
+        _assert_wrapper_tensor_alive(born, "dispatch")
+        hook()
+        combined, event, hook = buffer.combine(
+            recv,
+            idx,
+            w,
+            None,
+            args.timeout_us,
+            handle,
+            async_finish=False,
+            return_recv_hook=True,
+        )
+        del event
+        _assert_wrapper_tensor_alive(born, "combine")
+        hook()
+    finally:
+        cls._active_ranks_tensor = original
+    _check_identity_combine(
+        (x, idx, w, torch.ones(world, dtype=torch.int32), None),
+        combined,
+        "round holding only the hooks",
+    )
+
+
+def _assert_wrapper_tensor_alive(born, what):
+    assert born, f"{what}: the wrapper allocated no active_ranks to track"
+    ptr, ref = born[-1]
+    assert ref() is not None, (
+        f"{what}: the active_ranks the kernels hold at {hex(ptr)} was freed "
+        "while its receive was still pending"
+    )
+
+
 def check_unknown_handle(buffer, group, rank, world, args):
     """Combine finds its dispatch by the handle's src_info tensor; a handle
     with a copy of it must be rejected, not reduced with another's routing."""
@@ -548,6 +618,7 @@ def _worker(local_rank, world, args, port):
     check_duplicate_experts(buffer, group, local_rank, world, args, True)
     check_reused_src_info(buffer, group, local_rank, world, args)
     check_unknown_handle(buffer, group, local_rank, world, args)
+    check_hook_buffer_lifetime(buffer, group, local_rank, world, args)
     check_cross_stream(buffer, group, local_rank, world, args)
     check_fast_path_agreement(buffer, group, local_rank, world, args)
     check_round(
@@ -565,7 +636,8 @@ def _worker(local_rank, world, args, port):
         print(
             f"PASSED: {len(token_counts)} rounds + 2 empty-rank rounds"
             " + 4 two-batch rounds + duplicate experts"
-            " + reused src_info + rejected handle + cross-stream + fallback agreement"
+            " + reused src_info + rejected handle + hook lifetime"
+            " + cross-stream + fallback agreement"
             f"{' + dead-rank timeout' if world > 2 else ''} on {world} ranks "
             f"(hidden={args.hidden}, experts={args.num_experts}, topk={args.num_topk})",
             flush=True,

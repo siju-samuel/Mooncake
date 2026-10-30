@@ -1134,6 +1134,10 @@ class Buffer:
             x,
             topk_idx,
             topk_weights,
+            # The kernels read active_ranks through a raw pointer, and write a 0
+            # into it when a peer times out; the wrapper allocates it itself
+            # when the caller passes none.
+            active_ranks,
             packed_recv_x,
             packed_recv_x_scales,
             packed_recv_count,
@@ -1141,6 +1145,10 @@ class Buffer:
             packed_recv_layout_range,
             _cumulative_local_expert_recv_stats,
         )
+        # A deferred receive runs after this call returns, so the hook, not just
+        # the event, has to hold the buffers: callers keep the hook and often
+        # drop the event.
+        hook = self._wrap_hook_with_resources(hook, tensors_to_record)
         return (
             (packed_recv_x, packed_recv_x_scales) if use_fp8 else packed_recv_x,
             packed_recv_count,
@@ -1367,10 +1375,13 @@ class Buffer:
             x,
             topk_idx,
             topk_weights,
+            # See the note in dispatch: the kernels hold a raw pointer to it.
+            active_ranks,
             src_info,
             layout_range,
             combined_x,
         )
+        hook = self._wrap_hook_with_resources(hook, tensors_to_record)
         return (
             combined_x,
             EventOverlap(
