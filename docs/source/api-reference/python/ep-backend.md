@@ -452,6 +452,68 @@ matching dispatch `handle` and pass the resulting tensor back to `combine()` wit
 Reconnects EP peers after backend membership changes. Call it after PG recovery
 updates rank activeness so EP transport metadata and QPs can be refreshed.
 
+### `Buffer.barrier(timeout_us=-1)` — Intel XPU
+
+Waits until every rank of the EP group has reached this point. Enqueued on the
+current stream like dispatch and combine, so it orders the ranks' kernels, not
+their hosts, and doubles as a memory barrier between them: what a rank wrote
+before it is visible to a peer's reads after it.
+
+A rank that does not arrive within `timeout_us` (-1: wait indefinitely) is
+dropped from `Buffer.collective_active_ranks` and no longer waited for, as a
+timed-out rank is in dispatch and combine. Refill that tensor with `fill_(1)`
+to take a recovered rank back.
+
+On an elastic buffer this is the existing barrier over the staged peer set
+instead, and it uses the buffer's configured timeout. Other backends raise:
+use `torch.distributed`.
+
+### `Buffer.all_reduce(...)` — Intel XPU
+
+```python
+out, event = buffer.all_reduce(
+    tensor,
+    op="sum",
+    out=None,
+    timeout_us=-1,
+    async_finish=False,
+)
+```
+
+Reduces `tensor` over the EP group and gives every rank the result, in place
+unless `out` is given.
+
+Arguments:
+
+- `tensor`: contiguous input, of `torch.float32`, `torch.bfloat16`,
+  `torch.float16`, `torch.int32` or `torch.int64`.
+- `op`: `"sum"`, `"max"` or `"min"`.
+- `out`: optional output with the input's shape and dtype; defaults to
+  reducing in place.
+- `timeout_us`: as in `barrier()`. A rank that does not arrive is left out of
+  the reduction.
+- `async_finish`: when `True`, returns an event to wait on before reading the
+  result from another stream.
+
+Every rank must call this with the same element count, dtype and `op`: the
+ranks advance a shared round counter. The reduction runs in rank order on
+every rank, so they all produce bit-identical results, and BF16 and FP16 sums
+accumulate in FP32 and round once at the end.
+
+Each rank reads every other rank's contribution once, which is a single round
+trip whatever the rank count — what the sizes EP reduces need (routing
+statistics, auxiliary losses, expert counts). It also reads `num_ranks - 1`
+times the payload, against about twice for a ring, so `torch.distributed` is
+faster once a reduction is large enough for bandwidth rather than latency to
+decide; where that crossover falls depends on the interconnect, so measure it
+with `mooncake-ep/benchmarks/xpu_buffer_perf.py --collectives`. Both
+collectives fall back to the process group when the IPC fast path is
+unavailable, and `barrier()` then blocks the host as well.
+
+The shared buffer these use is created the first time one of them is called
+and exchanged over the process group, so a buffer that only dispatches and
+combines never allocates it. `Buffer.update_ep_member()` re-exchanges it.
+
 ## Default NCCL backend for `ElasticBuffer`
 
 `mooncake.mooncake_elastic_buffer.ElasticBuffer` now defaults to

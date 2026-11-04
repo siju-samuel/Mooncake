@@ -143,6 +143,28 @@ It provides the P2P / IPC fast path only:
 - Kernels run on the caller's `torch.xpu` stream. Zero-copy combine and the
   elastic buffer are not supported.
 
+It is also the only backend with native EP-group collectives beyond dispatch
+and combine: `Buffer.barrier()` and `Buffer.all_reduce()` (see the
+[Python API reference](../api-reference/python/ep-backend.md)). They run in a
+shared buffer of their own, created the first time one of them is called and
+handed to the peers over the process group like the dispatch/combine buffer,
+so a buffer that never reduces allocates nothing extra and the
+dispatch/combine buffer keeps its size and layout. Flags carry a round number
+rather than a ready bit, so a round never has to clear what an earlier one
+wrote, and reductions also acknowledge the previous round, which is what lets
+one staging area serve round after round. A reduction larger than that
+staging (4 MiB) runs in consecutive rounds.
+
+Every rank reads every other rank's contribution once and reduces it in rank
+order, so all ranks produce bit-identical results, and a reduction is one
+round trip whatever the rank count. That suits the sizes EP reduces. It also
+reads `num_ranks - 1` times the payload, against about twice for a ring, so
+`torch.distributed` is faster once a reduction is large enough for bandwidth
+rather than latency to decide; where that crossover falls depends on the
+interconnect, so measure it with
+`mooncake-ep/benchmarks/xpu_buffer_perf.py --collectives`. When the IPC fast
+path is unavailable, both collectives fall back to the process group.
+
 ## JIT kernel compilation
 
 On NVIDIA GPUs, Mooncake EP compiles its dispatch and combine kernels, including

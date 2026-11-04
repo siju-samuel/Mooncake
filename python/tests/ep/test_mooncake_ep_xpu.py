@@ -300,6 +300,193 @@ def check_duplicate_experts(buffer, group, rank, world, args, with_weights):
     assert bool(torch.isfinite(combined.float()).all())
 
 
+_COLLECTIVE_DTYPES = (
+    torch.float32,
+    torch.bfloat16,
+    torch.float16,
+    torch.int32,
+    torch.int64,
+)
+_COLLECTIVE_OPS = ("sum", "max", "min")
+
+
+def _collective_input(n, dtype, rank, device=None):
+    """Rank `rank`'s contribution to a reduction of `n` elements.
+
+    Drawn from a seed every rank knows, so each of them can compute the
+    expected result on its own instead of gathering the inputs.
+    """
+    gen = torch.Generator().manual_seed(9000 + 17 * rank + n % 97)
+    if dtype.is_floating_point:
+        t = torch.randn((n,), generator=gen) * (1 + rank)
+        return t.to(dtype) if device is None else t.to(dtype).to(device)
+    t = torch.randint(-10_000, 10_000, (n,), generator=gen, dtype=torch.int64)
+    return t.to(dtype) if device is None else t.to(dtype).to(device)
+
+
+def _collective_reference(n, dtype, ranks, op):
+    """What all_reduce must produce over `ranks`, element for element.
+
+    Reduced in rank order, like the kernel, and float sums accumulate in
+    float32 and round once at the end, so this is exact for every type.
+    """
+    parts = [_collective_input(n, dtype, r) for r in ranks]
+    acc = parts[0].float() if dtype.is_floating_point else parts[0].clone()
+    for p in parts[1:]:
+        q = p.float() if dtype.is_floating_point else p
+        if op == "sum":
+            acc = acc + q
+        elif op == "max":
+            acc = torch.maximum(acc, q)
+        else:
+            acc = torch.minimum(acc, q)
+    return acc.to(dtype)
+
+
+def check_collectives(buffer, group, rank, world, args, label=""):
+    """all_reduce over every supported type and reduction, at sizes that
+    cover the vector path, the scalar tail and more than one round."""
+    device = torch.device("xpu", torch.xpu.current_device())
+    live = list(range(world))
+    # 1: the scalar tail on its own. 1003: a tail after whole 16-byte
+    # vectors. 4096: whole vectors only.
+    for dtype in _COLLECTIVE_DTYPES:
+        for op in _COLLECTIVE_OPS:
+            for n in (1, 1003, 4096):
+                x = _collective_input(n, dtype, rank, device)
+                got, _ = buffer.all_reduce(x, op, timeout_us=args.timeout_us)
+                ref = _collective_reference(n, dtype, live, op).to(device)
+                torch.testing.assert_close(
+                    got,
+                    ref,
+                    rtol=0,
+                    atol=0,
+                    msg=lambda m: f"{label}all_reduce {dtype} {op} n={n}: {m}",
+                )
+    # Past one round of staging (4 MiB), so the reduction runs in several
+    # rounds and each has to wait for the peers to release the previous one.
+    n = 3 * (4 << 20) // 8 + 5
+    x = _collective_input(n, torch.int64, rank, device)
+    got, _ = buffer.all_reduce(x, "sum", timeout_us=args.timeout_us)
+    torch.testing.assert_close(
+        got,
+        _collective_reference(n, torch.int64, live, "sum").to(device),
+        rtol=0,
+        atol=0,
+        msg=lambda m: f"{label}all_reduce over {n} int64 in several rounds: {m}",
+    )
+    # An out-of-place reduction must leave its input alone.
+    x = _collective_input(64, torch.float32, rank, device)
+    keep = x.clone()
+    out = torch.empty_like(x)
+    got, _ = buffer.all_reduce(x, "sum", out=out, timeout_us=args.timeout_us)
+    torch.xpu.synchronize()
+    assert got.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(x, keep, rtol=0, atol=0)
+    torch.testing.assert_close(
+        out, _collective_reference(64, torch.float32, live, "sum").to(device)
+    )
+    # Empty and asynchronous reductions still keep the ranks in step.
+    buffer.all_reduce(torch.empty((0,), dtype=torch.float32, device=device))
+    x = _collective_input(2048, torch.bfloat16, rank, device)
+    got, event = buffer.all_reduce(x, "sum", async_finish=True)
+    event.current_stream_wait()
+    torch.testing.assert_close(
+        got, _collective_reference(2048, torch.bfloat16, live, "sum").to(device)
+    )
+    if rank == 0:
+        print(f"{label}collectives ok", flush=True)
+
+
+def check_barrier(buffer, group, rank, world, args):
+    """Barriers, on their own and interleaved with reductions: they share the
+    round counter the ranks keep in step, so a barrier that did not count or
+    did not wait would hang or corrupt the reduction that follows."""
+    device = torch.device("xpu", torch.xpu.current_device())
+    for _ in range(4):
+        buffer.barrier(args.timeout_us)
+    # One rank held back: the others must be waiting in the barrier, not past
+    # it, so the reduction that follows is still correct.
+    for holder in range(world):
+        if rank == holder:
+            x = torch.randn((1024, 1024), device=device)
+            for _ in range(4):
+                x = x @ x.t()
+        buffer.barrier(args.timeout_us)
+        y = _collective_input(512, torch.int32, rank, device)
+        got, _ = buffer.all_reduce(y, "sum", timeout_us=args.timeout_us)
+        buffer.barrier(args.timeout_us)
+        torch.xpu.synchronize()
+        torch.testing.assert_close(
+            got,
+            _collective_reference(512, torch.int32, list(range(world)), "sum").to(
+                device
+            ),
+            rtol=0,
+            atol=0,
+        )
+    assert buffer.collective_active_ranks.tolist() == [1] * world
+    if rank == 0:
+        print("barrier ok", flush=True)
+
+
+def check_collective_fallback(buffer, group, rank, world, args):
+    """With the fast path off, the collectives must go through the process
+    group and produce the same results."""
+    device = torch.device("xpu", torch.xpu.current_device())
+    buffer._use_fallback = True
+    try:
+        for dtype in (torch.float32, torch.int64):
+            x = _collective_input(777, dtype, rank, device)
+            got, _ = buffer.all_reduce(x, "sum")
+            torch.xpu.synchronize()
+            ref = _collective_reference(777, dtype, list(range(world)), "sum").to(
+                device
+            )
+            if dtype.is_floating_point:
+                torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+            else:
+                torch.testing.assert_close(got, ref, rtol=0, atol=0)
+        buffer.barrier()
+    finally:
+        buffer._use_fallback = False
+    if rank == 0:
+        print("collective fallback ok", flush=True)
+
+
+def check_collective_rejects(buffer, group, rank, world, args):
+    """Inputs the native collectives cannot take must be refused, not
+    silently reduced as something else."""
+    device = torch.device("xpu", torch.xpu.current_device())
+    for bad in (
+        torch.ones((4,), dtype=torch.float64, device=device),
+        torch.ones((4,), dtype=torch.int8, device=device),
+        torch.ones((4, 4), device=device).t(),
+    ):
+        try:
+            buffer.all_reduce(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"all_reduce accepted {bad.dtype}, {bad.stride()}")
+    try:
+        buffer.all_reduce(torch.ones((4,), device=device), "prod")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("all_reduce accepted an unknown reduction")
+    try:
+        buffer.all_reduce(
+            torch.ones((4,), device=device), out=torch.ones((5,), device=device)
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("all_reduce accepted a mismatched out tensor")
+    if rank == 0:
+        print("collective rejects ok", flush=True)
+
+
 def _identity_round(buffer, world, args, n, timeout_us=None):
     """Inputs for a round whose experts return their input unchanged."""
     device = torch.device("xpu", torch.xpu.current_device())
@@ -450,9 +637,10 @@ def check_fast_path_agreement(buffer, group, rank, world, args):
 
 
 def check_dead_rank(buffer, group, rank, world, args):
-    """The last rank skips a dispatch/combine. The others must time out on it,
-    drop it from active_ranks, and finish from the remaining ranks, as the
-    CUDA path does. Leaves the buffer unusable, so it runs last."""
+    """The last rank skips a reduction and a dispatch/combine. The others must
+    time out on it, drop it from active_ranks, and finish from the remaining
+    ranks, as the CUDA path does. Leaves the buffer unusable, so it runs
+    last."""
     device = torch.device("xpu", torch.xpu.current_device())
     hidden, num_experts, num_topk = args.hidden, args.num_experts, args.num_topk
     num_local = num_experts // world
@@ -460,6 +648,21 @@ def check_dead_rank(buffer, group, rank, world, args):
     dist.barrier(_CPU_GROUP)
     if rank == dead:
         return
+
+    # A reduction the dead rank never joins: it is dropped from the
+    # collectives' own rank mask and left out of the result.
+    live = [r for r in range(world) if r != dead]
+    x = _collective_input(1024, torch.float32, rank, device)
+    got, _ = buffer.all_reduce(x, "sum", timeout_us=2_000_000)
+    torch.xpu.synchronize()
+    mask = buffer.collective_active_ranks.tolist()
+    assert mask == [1] * dead + [0], f"collective_active_ranks={mask}"
+    torch.testing.assert_close(
+        got, _collective_reference(1024, torch.float32, live, "sum").to(device)
+    )
+    # And a barrier past it still returns.
+    buffer.barrier(2_000_000)
+    torch.xpu.synchronize()
     n = args.max_tokens // 2
     x = torch.randn((n, hidden), device=device).to(torch.bfloat16)
     idx = _route(n, num_experts, num_topk, 0, device)
@@ -549,7 +752,15 @@ def _worker(local_rank, world, args, port):
     check_reused_src_info(buffer, group, local_rank, world, args)
     check_unknown_handle(buffer, group, local_rank, world, args)
     check_cross_stream(buffer, group, local_rank, world, args)
+    check_collective_rejects(buffer, group, local_rank, world, args)
+    check_collectives(buffer, group, local_rank, world, args)
+    check_barrier(buffer, group, local_rank, world, args)
+    check_collective_fallback(buffer, group, local_rank, world, args)
     check_fast_path_agreement(buffer, group, local_rank, world, args)
+    # The reconnects above remade the peer mappings, so the collective buffer
+    # has to be shared again -- and the ranks have to agree on where their
+    # round counters continue from.
+    check_collectives(buffer, group, local_rank, world, args, "after reconnect: ")
     check_round(
         buffer, group, local_rank, world, args, args.max_tokens, False, False, True
     )
@@ -565,7 +776,8 @@ def _worker(local_rank, world, args, port):
         print(
             f"PASSED: {len(token_counts)} rounds + 2 empty-rank rounds"
             " + 4 two-batch rounds + duplicate experts"
-            " + reused src_info + rejected handle + cross-stream + fallback agreement"
+            " + reused src_info + rejected handle + cross-stream"
+            " + all_reduce + barrier + collective fallback + fallback agreement"
             f"{' + dead-rank timeout' if world > 2 else ''} on {world} ranks "
             f"(hidden={args.hidden}, experts={args.num_experts}, topk={args.num_topk})",
             flush=True,

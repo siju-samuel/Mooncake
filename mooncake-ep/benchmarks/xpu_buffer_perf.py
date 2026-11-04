@@ -10,6 +10,11 @@ the next peer-to-peer send several-fold, which a busy MoE layer never sees.
     python mooncake-ep/benchmarks/xpu_buffer_perf.py --num-ranks 4 \\
         --hidden 7168 --experts 256 --topk 8 --tokens 1,16,64,128
 
+--collectives instead times the EP group's barrier and all-reduce against the
+ones torch.distributed offers, over the sizes in --elements:
+
+    python mooncake-ep/benchmarks/xpu_buffer_perf.py --num-ranks 4 --collectives
+
 --pipelined instead issues the iterations back to back with no host sync in
 between, as consecutive MoE layers do, and reports the mean per iteration.
 --weights-at-dispatch passes the top-k weights to dispatch, so combine
@@ -153,6 +158,52 @@ def bench_pipelined(dispatch, combine, cpu_group, args):
     return stats.tolist()
 
 
+def bench_once(fn, cpu_group, args):
+    """Mean wall time of `fn`, worst rank, issued back to back with no host
+    sync in between, as a model issues them. A CPU barrier before each
+    iteration would charge the collective the ranks' own skew, which at these
+    latencies is most of what it measures."""
+    for _ in range(args.warmup):
+        fn()
+    torch.xpu.synchronize()
+    dist.barrier(cpu_group)
+    t0 = time.perf_counter()
+    for _ in range(args.iters):
+        fn()
+    torch.xpu.synchronize()
+    stat = torch.tensor([(time.perf_counter() - t0) / args.iters], dtype=torch.float64)
+    dist.all_reduce(stat, op=dist.ReduceOp.MAX, group=cpu_group)
+    return stat.item()
+
+
+def bench_collectives(buffer, cpu_group, rank, world, args):
+    """The EP group's barrier and all-reduce against the ones the process
+    group offers, over a sweep of reduction sizes."""
+    device = torch.device("xpu", torch.xpu.current_device())
+    if rank == 0:
+        print(
+            f"impl={args.impl} ranks={world}  (mean us, worst rank)\n"
+            f"{'elements':>9} {'bytes':>9} {'mooncake':>9} {'group':>9}"
+        )
+    t = bench_once(lambda: buffer.barrier(args.timeout_us), cpu_group, args)
+    g = bench_once(lambda: dist.barrier(buffer.group), cpu_group, args)
+    if rank == 0:
+        print(f"{'barrier':>9} {'-':>9} {t * 1e6:>9.1f} {g * 1e6:>9.1f}", flush=True)
+    for n in [int(e) for e in args.elements.split(",")]:
+        x = torch.randn((n,), device=device).to(torch.bfloat16)
+        t = bench_once(
+            lambda: buffer.all_reduce(x, "sum", timeout_us=args.timeout_us),
+            cpu_group,
+            args,
+        )
+        g = bench_once(lambda: dist.all_reduce(x, group=buffer.group), cpu_group, args)
+        if rank == 0:
+            print(
+                f"{n:>9} {n * 2:>9} {t * 1e6:>9.1f} {g * 1e6:>9.1f}",
+                flush=True,
+            )
+
+
 def worker(local_rank, world, args, port):
     torch.xpu.set_device(_device_for(local_rank))
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
@@ -164,6 +215,17 @@ def worker(local_rank, world, args, port):
     buffer = make_buffer(
         args.impl, group, args.max_tokens, args.hidden, world, args.experts
     )
+
+    if args.collectives:
+        assert args.impl != "alltoall", "--collectives needs a Mooncake EP buffer"
+        bench_collectives(buffer, cpu_group, local_rank, world, args)
+        torch.xpu.synchronize()
+        dist.barrier(cpu_group)
+        del buffer
+        torch.xpu.synchronize()
+        dist.barrier(cpu_group)
+        dist.destroy_process_group()
+        return
 
     if local_rank == 0:
         print(
@@ -177,7 +239,7 @@ def worker(local_rank, world, args, port):
             d, rt = bench(buffer, cpu_group, local_rank, world, args, n, use_fp8)
             if local_rank == 0:
                 print(
-                    f"{n:>6} {'fp8' if use_fp8 else 'bf16':>5} {d*1e6:>10.1f} {rt*1e6:>17.1f}",
+                    f"{n:>6} {'fp8' if use_fp8 else 'bf16':>5} {d * 1e6:>10.1f} {rt * 1e6:>17.1f}",
                     flush=True,
                 )
     torch.xpu.synchronize()
@@ -202,6 +264,12 @@ def main():
     p.add_argument("--fp8", action="store_true")
     p.add_argument("--weights-at-dispatch", action="store_true")
     p.add_argument("--pipelined", action="store_true")
+    p.add_argument(
+        "--collectives",
+        action="store_true",
+        help="time barrier and all_reduce instead of dispatch and combine",
+    )
+    p.add_argument("--elements", default="1024,16384,262144,4194304")
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--iters", type=int, default=30)
     p.add_argument("--timeout-us", type=int, default=30_000_000)

@@ -18,15 +18,10 @@
 
 #include <cstdint>
 
+#include "xpu_ep_sync.h"
+
 namespace mooncake {
 namespace xpu_ep {
-
-// Pointers into the current half are local addresses; a peer's copy is
-// reached by rebasing onto peer_bases[rank].
-struct PeerView {
-    void* local_base;
-    void* const* peer_bases;  // device table, nullptr for an unmapped rank
-};
 
 // One dispatch's slice of the receive table (see recv_table_ints), for a
 // dispatch given top-k weights; all null otherwise.

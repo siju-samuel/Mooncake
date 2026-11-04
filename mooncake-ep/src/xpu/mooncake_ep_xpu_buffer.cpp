@@ -16,8 +16,10 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <string>
 
+#include "xpu_ep_collectives.h"
 #include "xpu_ep_common.h"
 #include "xpu_ep_kernels.h"
 
@@ -26,9 +28,11 @@ namespace xpu_ep {
 
 namespace {
 
-// Workspace (not shared with peers): per-expert slot counters, the two
-// send-kernel arrival counters and the per-rank counters, then per dispatch
-// slot the top-k snapshot and the packed entry of every pick.
+// Workspace (not shared with peers): per-expert slot counters, the kernel
+// arrival counters and the per-rank counters, then per dispatch slot the
+// top-k snapshot and the packed entry of every pick. The arrival counters
+// share one cache line: [0] dispatch, [1] combine, [2] and [3] the
+// collective send and receive.
 constexpr size_t kCounterBytes = 64 * 1024;
 constexpr int kMaxExperts = kCounterBytes / sizeof(int);
 constexpr size_t kDoneOffset = kCounterBytes;
@@ -93,6 +97,7 @@ MooncakeEpXpuBuffer::~MooncakeEpXpuBuffer() {
     }
     if (workspace_) sycl::free(workspace_, queue_);
     if (recv_tables_) sycl::free(recv_tables_, queue_);
+    coll_.reset();
     ipc_.reset();
 }
 
@@ -272,6 +277,154 @@ MooncakeEpXpuBuffer::Result MooncakeEpXpuBuffer::dispatch(
     std::optional<XpuEventHandle> event;
     if (async) event.emplace(q.ext_oneapi_submit_barrier());
     return {event, hook};
+}
+
+std::vector<int32_t> MooncakeEpXpuBuffer::get_collective_ipc_handle() {
+    XPU_EP_CHECK(num_ranks_ > 1,
+                 "a single rank shares its collective buffer with nobody");
+    if (!coll_)
+        coll_ = std::make_unique<XpuIpcBuffer>(
+            queue_, collective_buffer_bytes(num_ranks_), rank_, num_ranks_);
+    std::vector<int32_t> out = coll_->exportHandle();
+    // The round this rank has reached, so a group that re-syncs agrees on
+    // where to continue from (see sync_collective_ipc_handles).
+    out.push_back(coll_round_);
+    return out;
+}
+
+void MooncakeEpXpuBuffer::sync_collective_ipc_handles(
+    const std::vector<std::vector<int32_t>>& remote_handles,
+    const std::vector<int>& active_ranks_mask) {
+    XPU_EP_CHECK(coll_ != nullptr,
+                 "call get_collective_ipc_handle() before sharing the "
+                 "collective buffer");
+    XPU_EP_CHECK(static_cast<int>(remote_handles.size()) == num_ranks_,
+                 "expected one collective IPC handle per rank");
+    // Remapping peers closes the old mappings, which launched kernels may
+    // still be reading.
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_event_.wait();
+    }
+    queue_.wait();
+
+    // Rounds are never cleared from the flags, so a re-sync has to continue
+    // past every round any rank has run rather than start over: a rank whose
+    // flags still hold round N would otherwise satisfy a wait for round 1.
+    std::vector<std::vector<int32_t>> stripped;
+    stripped.reserve(remote_handles.size());
+    int32_t round = coll_round_;
+    for (const auto& h : remote_handles) {
+        if (h.empty()) {
+            stripped.push_back(h);
+            continue;
+        }
+        round = std::max(round, h.back());
+        stripped.emplace_back(h.begin(), h.end() - 1);
+    }
+    coll_->importPeers(stripped, active_ranks_mask);
+    coll_round_ = round;
+    // Every rank has finished the rounds it ran before this exchange, so no
+    // peer is still reading this rank's staging.
+    coll_data_round_ = 0;
+}
+
+bool MooncakeEpXpuBuffer::collectives_ready() const {
+    return num_ranks_ == 1 || (coll_ && coll_->allPeersAccessible());
+}
+
+void MooncakeEpXpuBuffer::requireCollectives() const {
+    XPU_EP_CHECK(collectives_ready(),
+                 "the collective buffer is not shared with every peer; "
+                 "exchange it with get_collective_ipc_handle() and "
+                 "sync_collective_ipc_handles() first");
+}
+
+CollectiveArgs MooncakeEpXpuBuffer::collectiveArgs(uint64_t active_ranks_ptr,
+                                                   int timeout_us) {
+    CollectiveLayout layout(coll_->base(), num_ranks_);
+    CollectiveArgs a{};
+    a.active_ranks = reinterpret_cast<int32_t*>(active_ranks_ptr);
+    a.arrive = layout.arrive;
+    a.ack = layout.ack;
+    a.stage = layout.stage;
+    a.done_counter = reinterpret_cast<int*>(workspace_ + kDoneOffset) + 2;
+    a.peers = PeerView{coll_->base(), coll_->peerBases()};
+    a.rank = rank_;
+    a.num_ranks = num_ranks_;
+    a.timeout_ticks = timeoutTicks(timeout_us);
+    a.max_wgs = max_wgs_;
+    return a;
+}
+
+std::optional<XpuEventHandle> MooncakeEpXpuBuffer::barrier(
+    uint64_t active_ranks_ptr, int timeout_us, bool async,
+    uint64_t compute_stream_ptr) {
+    sycl::queue& q = queueFor(compute_stream_ptr);
+    if (num_ranks_ > 1) {
+        XPU_EP_CHECK(active_ranks_ptr != 0, "active_ranks is required");
+        requireCollectives();
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (num_ranks_ > 1) {
+        orderAfterLast(q);
+        CollectiveArgs a = collectiveArgs(active_ranks_ptr, timeout_us);
+        a.round = ++coll_round_;
+        last_event_ = collective_barrier(q, a);
+    }
+    std::optional<XpuEventHandle> event;
+    if (async) event.emplace(q.ext_oneapi_submit_barrier());
+    return event;
+}
+
+std::optional<XpuEventHandle> MooncakeEpXpuBuffer::all_reduce(
+    uint64_t x_ptr, uint64_t out_ptr, int64_t num_elements,
+    CollectiveDtype dtype, CollectiveOp op, uint64_t active_ranks_ptr,
+    int timeout_us, bool async, uint64_t compute_stream_ptr) {
+    XPU_EP_CHECK(num_elements >= 0, "num_elements must not be negative");
+    XPU_EP_CHECK(num_elements == 0 || (x_ptr != 0 && out_ptr != 0),
+                 "all_reduce needs an input and an output");
+    sycl::queue& q = queueFor(compute_stream_ptr);
+    const size_t esz = collective_dtype_size(dtype);
+    if (num_ranks_ > 1) {
+        XPU_EP_CHECK(active_ranks_ptr != 0, "active_ranks is required");
+        requireCollectives();
+    }
+    // Whole 16-byte vectors per round, so every round but the last reads a
+    // peer's staging 16 bytes at a time.
+    const int64_t per_vec = static_cast<int64_t>(sizeof(vec4) / esz);
+    const int64_t chunk =
+        static_cast<int64_t>(kCollectiveStageBytes / esz) / per_vec * per_vec;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    orderAfterLast(q);
+    if (num_ranks_ == 1) {
+        // Nothing to reduce with; the result is the input.
+        if (out_ptr != x_ptr && num_elements > 0)
+            last_event_ = q.memcpy(reinterpret_cast<void*>(out_ptr),
+                                   reinterpret_cast<const void*>(x_ptr),
+                                   static_cast<size_t>(num_elements) * esz);
+    } else {
+        CollectiveArgs a = collectiveArgs(active_ranks_ptr, timeout_us);
+        a.dtype = dtype;
+        a.op = op;
+        // An empty reduction still runs one round: every rank advances its
+        // round counter by the same amount, whatever it reduces.
+        for (int64_t off = 0; off < std::max<int64_t>(num_elements, 1);
+             off += chunk) {
+            a.num_elements = std::min(chunk, num_elements - off);
+            a.x = reinterpret_cast<const uint8_t*>(x_ptr) + off * esz;
+            a.out = reinterpret_cast<uint8_t*>(out_ptr) + off * esz;
+            a.round = ++coll_round_;
+            a.ack_round = coll_data_round_;
+            last_event_ = all_reduce_send(q, a);
+            last_event_ = all_reduce_recv(q, a);
+            coll_data_round_ = a.round;
+        }
+    }
+    std::optional<XpuEventHandle> event;
+    if (async) event.emplace(q.ext_oneapi_submit_barrier());
+    return event;
 }
 
 MooncakeEpXpuBuffer::Result MooncakeEpXpuBuffer::combine(

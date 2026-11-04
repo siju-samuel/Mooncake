@@ -25,6 +25,7 @@
 #include <tuple>
 #include <vector>
 
+#include "xpu_ep_collectives.h"
 #include "xpu_ep_common.h"
 #include "xpu_ep_kernels.h"
 #include "xpu_ipc.h"
@@ -89,6 +90,46 @@ class MooncakeEpXpuBuffer {
                    uint64_t combined_x_ptr, bool async, bool return_recv_hook,
                    uint64_t compute_stream_ptr);
 
+    // ---- Collectives over the EP group other than dispatch and combine ----
+    //
+    // They run in a shared buffer of their own, so the dispatch and combine
+    // buffer keeps both its size and its layout, and a buffer that never
+    // reduces pays nothing: the collective buffer is allocated by the first
+    // get_collective_ipc_handle() call. Sharing it works exactly like the EP
+    // buffer's: the caller exchanges the handle over its process group and
+    // passes every rank's back to sync_collective_ipc_handles(). The handle
+    // carries this rank's round counter too, so a group that re-syncs
+    // continues from the highest round any of its ranks has reached.
+    std::vector<int32_t> get_collective_ipc_handle();
+    void sync_collective_ipc_handles(
+        const std::vector<std::vector<int32_t>>& remote_handles,
+        const std::vector<int>& active_ranks_mask);
+    // Whether barrier() and all_reduce() can run natively: every peer's
+    // collective buffer is mapped and readable (trivially true at one rank).
+    bool collectives_ready() const;
+
+    // Every rank of the group must call these in the same order and, for
+    // all_reduce(), with the same element count and type: they advance a
+    // round counter that the ranks keep in step with each other.
+    //
+    // Both are enqueued on `compute_stream_ptr` and return an event only when
+    // `async` is set, as dispatch and combine do. A rank that does not reach
+    // the round before `timeout_us` is dropped from `active_ranks` (an int32
+    // tensor of num_ranks entries, which the caller must keep alive until the
+    // kernels finish) and left out of the reduction.
+    std::optional<XpuEventHandle> barrier(uint64_t active_ranks_ptr,
+                                          int timeout_us, bool async,
+                                          uint64_t compute_stream_ptr);
+
+    // Reduces `num_elements` elements of `x_ptr` across the group with `op`
+    // and writes the result to `out_ptr` in every rank; `out_ptr` may be
+    // `x_ptr`. A reduction longer than one round's staging runs in
+    // consecutive rounds.
+    std::optional<XpuEventHandle> all_reduce(
+        uint64_t x_ptr, uint64_t out_ptr, int64_t num_elements,
+        CollectiveDtype dtype, CollectiveOp op, uint64_t active_ranks_ptr,
+        int timeout_us, bool async, uint64_t compute_stream_ptr);
+
    private:
     sycl::queue& queueFor(uint64_t stream_ptr);
     // Both need mu_ held.
@@ -100,6 +141,9 @@ class MooncakeEpXpuBuffer {
     void checkShape(int hidden, int num_topk,
                     int num_max_dispatch_tokens_per_rank,
                     int num_experts) const;
+    void requireCollectives() const;
+    // Needs mu_ held.
+    CollectiveArgs collectiveArgs(uint64_t active_ranks_ptr, int timeout_us);
 
     int rank_, num_ranks_;
     int64_t num_ep_buffer_bytes_;
@@ -124,6 +168,13 @@ class MooncakeEpXpuBuffer {
     // recv_table_ints(num_ranks) per slot, allocated by the first dispatch
     // given top-k weights.
     int32_t* recv_tables_ = nullptr;
+
+    // The collective buffer, and the rounds run in it: the last one posted,
+    // and the last one that staged data, which the next such round waits for
+    // the peers to have read before it overwrites that staging.
+    std::unique_ptr<XpuIpcBuffer> coll_;
+    int32_t coll_round_ = 0;
+    int32_t coll_data_round_ = 0;
 };
 
 }  // namespace xpu_ep

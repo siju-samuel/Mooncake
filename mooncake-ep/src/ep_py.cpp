@@ -59,6 +59,18 @@ PYBIND11_MODULE(_ep, m) {
 #if !defined(MOONCAKE_EP_USE_XPU)
     m.attr("MAX_QP_COUNT") = pybind11::int_(MAX_QP_COUNT);
     bind_legacy_buffer_perf(m);
+#else
+    // What Buffer.all_reduce() can reduce, and with which reduction.
+    py::enum_<xpu_ep::CollectiveDtype>(m, "CollectiveDtype")
+        .value("FLOAT32", xpu_ep::CollectiveDtype::kFloat32)
+        .value("BFLOAT16", xpu_ep::CollectiveDtype::kBFloat16)
+        .value("FLOAT16", xpu_ep::CollectiveDtype::kFloat16)
+        .value("INT32", xpu_ep::CollectiveDtype::kInt32)
+        .value("INT64", xpu_ep::CollectiveDtype::kInt64);
+    py::enum_<xpu_ep::CollectiveOp>(m, "CollectiveOp")
+        .value("SUM", xpu_ep::CollectiveOp::kSum)
+        .value("MAX", xpu_ep::CollectiveOp::kMax)
+        .value("MIN", xpu_ep::CollectiveOp::kMin);
 #endif
 
     py::class_<EpBuffer> buffer(m, "Buffer");
@@ -78,6 +90,23 @@ PYBIND11_MODULE(_ep, m) {
         .def("is_roce", &EpBuffer::is_roce)
         .def("get_ipc_handle", &EpBuffer::get_ipc_handle)
         .def("sync_nvlink_ipc_handles", &EpBuffer::sync_nvlink_ipc_handles);
+#if defined(MOONCAKE_EP_USE_XPU)
+    // Collectives over the EP group other than dispatch and combine. They
+    // use a shared buffer of their own, handed to the peers like the EP
+    // buffer's but only once a collective is actually used.
+    buffer
+        .def("get_collective_ipc_handle", &EpBuffer::get_collective_ipc_handle)
+        .def("sync_collective_ipc_handles",
+             &EpBuffer::sync_collective_ipc_handles)
+        .def("collectives_ready", &EpBuffer::collectives_ready)
+        .def("barrier", &EpBuffer::barrier, py::arg("active_ranks_ptr"),
+             py::arg("timeout_us"), py::arg("async"),
+             py::arg("compute_stream_ptr"))
+        .def("all_reduce", &EpBuffer::all_reduce, py::arg("x_ptr"),
+             py::arg("out_ptr"), py::arg("num_elements"), py::arg("dtype"),
+             py::arg("op"), py::arg("active_ranks_ptr"), py::arg("timeout_us"),
+             py::arg("async"), py::arg("compute_stream_ptr"));
+#endif
 #if !defined(MOONCAKE_EP_USE_XPU)
     // RDMA (IBGDA) bootstrap; XPU reaches peers over Level Zero IPC only.
     buffer.def("update_local_qpns", &EpBuffer::update_local_qpns)

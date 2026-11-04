@@ -30,6 +30,11 @@ _ZERO_COPY_COMBINE_UNSUPPORTED = (
     "tensor to combine() with zero_copy=False"
 )
 
+_COLLECTIVES_UNSUPPORTED = (
+    "Native Mooncake EP collectives (barrier, all_reduce) are implemented on "
+    "Intel XPU only; use torch.distributed on other backends"
+)
+
 
 @functools.lru_cache(maxsize=None)
 def _device_type() -> str:
@@ -37,6 +42,26 @@ def _device_type() -> str:
     from mooncake import ep
 
     return getattr(ep, "DEVICE_TYPE", "cuda")
+
+
+@functools.lru_cache(maxsize=None)
+def _collective_enums() -> Tuple[dict, dict]:
+    """The native element types and reductions, by torch dtype and op name."""
+    from mooncake import ep
+
+    dtypes = {
+        torch.float32: ep.CollectiveDtype.FLOAT32,
+        torch.bfloat16: ep.CollectiveDtype.BFLOAT16,
+        torch.float16: ep.CollectiveDtype.FLOAT16,
+        torch.int32: ep.CollectiveDtype.INT32,
+        torch.int64: ep.CollectiveDtype.INT64,
+    }
+    ops = {
+        "sum": (ep.CollectiveOp.SUM, dist.ReduceOp.SUM),
+        "max": (ep.CollectiveOp.MAX, dist.ReduceOp.MAX),
+        "min": (ep.CollectiveOp.MIN, dist.ReduceOp.MIN),
+    }
+    return dtypes, ops
 
 
 def _native_current_stream_ptr() -> int:
@@ -151,6 +176,19 @@ class Buffer:
         self._maca_phase_token: Optional[torch.Tensor] = None
         self._maca_phase_recv_tokens: Optional[List[torch.Tensor]] = None
         self._warned_active_ranks_without_mooncake_backend = False
+        # The collective buffer is shared with the peers by the first
+        # barrier() or all_reduce(), so a buffer that only dispatches and
+        # combines never allocates it. The rank mask those collectives read
+        # has to live on the device the native buffer was built on, which is
+        # the one whose stream it was given.
+        self._collectives_ready = False
+        self._collectives_fallback = False
+        self._collective_active_ranks: Optional[torch.Tensor] = None
+        self._collective_device = (
+            torch.device("xpu", torch.xpu.current_device())
+            if self.device_type == "xpu"
+            else None
+        )
         self.connect()
 
     @classmethod
@@ -209,6 +247,10 @@ class Buffer:
         self._maca_phase_token = None
         self._maca_phase_recv_tokens = None
         self._warned_active_ranks_without_mooncake_backend = False
+        self._collectives_ready = False
+        self._collectives_fallback = False
+        self._collective_active_ranks = None
+        self._collective_device = None
         self._is_elastic = True
         self.disable_ll_nvlink = disable_ll_nvlink
         self.explicitly_destroy = explicitly_destroy
@@ -432,9 +474,185 @@ class Buffer:
         self._require_elastic_runtime()
         self.runtime._clean_mask_buffer(_native_current_stream_ptr())
 
-    def barrier(self) -> None:
-        self._require_elastic_runtime()
-        self.runtime._barrier(self.timeout_ms * 1000, _native_current_stream_ptr())
+    def barrier(self, timeout_us: int = -1) -> None:
+        """Wait until every rank of the EP group has reached this point.
+
+        Enqueued on the current stream like dispatch and combine, so it
+        orders the ranks' kernels, not their hosts, and also acts as a memory
+        barrier between them: what a rank wrote before it is visible to a
+        peer's reads after it. ``timeout_us`` of -1 waits indefinitely;
+        otherwise a rank that does not arrive in time is dropped from
+        :attr:`collective_active_ranks` and no longer waited for.
+
+        Elastic buffers keep their own barrier over the staged peer set and
+        ignore ``timeout_us`` in favour of their configured timeout.
+        """
+        if self._is_elastic:
+            self._require_elastic_runtime()
+            self.runtime._barrier(self.timeout_ms * 1000, _native_current_stream_ptr())
+            return
+        if self.device_type != "xpu":
+            raise RuntimeError(_COLLECTIVES_UNSUPPORTED)
+        if self.group_size == 1:
+            return
+        if self._use_fallback or not self._ensure_collectives():
+            # Unlike the native barrier, the group's blocks the host too.
+            dist.barrier(group=self.group)
+            return
+        self.runtime.barrier(
+            self.collective_active_ranks.data_ptr(),
+            timeout_us,
+            False,
+            _native_current_stream_ptr(),
+        )
+
+    def all_reduce(
+        self,
+        tensor: torch.Tensor,
+        op: str = "sum",
+        out: Optional[torch.Tensor] = None,
+        timeout_us: int = -1,
+        async_finish: bool = False,
+    ) -> Tuple[torch.Tensor, EventOverlap]:
+        """Reduce `tensor` over the EP group and give every rank the result.
+
+        Every rank must call this with the same element count, dtype and
+        `op`; the reduction runs in rank order on all of them, so they all
+        get the same bits. `tensor` must be contiguous, of one of float32,
+        bfloat16, float16, int32 or int64, and `op` one of "sum", "max" or
+        "min". The result goes to `out`, or in place when it is None.
+
+        BF16 and FP16 sums accumulate in float32 and round once at the end.
+        A rank that does not arrive within `timeout_us` (-1: wait
+        indefinitely) is dropped from :attr:`collective_active_ranks` and
+        left out of the reduction.
+
+        Every rank reads every other rank's contribution once, which is a
+        single round trip whatever the rank count -- what the sizes EP
+        reduces need (routing statistics, auxiliary losses, expert counts).
+        It also reads (num_ranks - 1) times the payload, against about twice
+        for a ring, so once a reduction is large enough for bandwidth rather
+        than latency to decide, torch.distributed is faster; where that
+        crossover falls depends on the interconnect, so measure it with
+        mooncake-ep/benchmarks/xpu_buffer_perf.py --collectives.
+
+        Returns the output tensor and, with `async_finish`, an event to wait
+        on before reading it from another stream.
+        """
+        if self.device_type != "xpu" or self._is_elastic:
+            raise RuntimeError(_COLLECTIVES_UNSUPPORTED)
+        dtypes, ops = _collective_enums()
+        if tensor.dtype not in dtypes:
+            raise ValueError(
+                f"Mooncake EP all_reduce does not support {tensor.dtype}; it "
+                "reduces float32, bfloat16, float16, int32 and int64"
+            )
+        if op not in ops:
+            raise ValueError(f"op must be one of {sorted(ops)}, not {op!r}")
+        if not tensor.is_contiguous():
+            raise ValueError("all_reduce needs a contiguous input tensor")
+        if out is None:
+            out = tensor
+        elif (
+            out.dtype != tensor.dtype
+            or out.shape != tensor.shape
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "out must be contiguous and have the input's shape and dtype"
+            )
+        native_op, group_op = ops[op]
+        if self.group_size == 1 or self._use_fallback or not self._ensure_collectives():
+            if out is not tensor:
+                out.copy_(tensor)
+            if self.group_size > 1:
+                self._fallback_all_reduce(out, group_op)
+            return out, EventOverlap()
+        event = self.runtime.all_reduce(
+            tensor.data_ptr(),
+            out.data_ptr(),
+            tensor.numel(),
+            dtypes[tensor.dtype],
+            native_op,
+            self.collective_active_ranks.data_ptr(),
+            timeout_us,
+            async_finish,
+            _native_current_stream_ptr(),
+        )
+        return out, EventOverlap(event, (tensor, out) if async_finish else None)
+
+    @property
+    def collective_active_ranks(self) -> torch.Tensor:
+        """The rank mask barrier() and all_reduce() read, and clear a timed-out
+        rank from. One tensor per buffer, not one per call: the kernels write
+        to it, so it has to outlive the call that enqueued them. It starts
+        all ones and stays as the collectives leave it; refill it with
+        ``fill_(1)`` to take a recovered rank back."""
+        if self._is_elastic:
+            return self._active_ranks
+        if self._collective_active_ranks is None:
+            self._collective_active_ranks = torch.ones(
+                (self.group_size,),
+                dtype=torch.int32,
+                device=self._collective_device,
+            )
+        return self._collective_active_ranks
+
+    def _ensure_collectives(self) -> bool:
+        """Share the collective buffer with the peers, once per connect().
+
+        False when any rank could not map it: every rank then has to fall
+        back to the process group together, since one left in the native
+        kernels would wait forever on one that did not.
+        """
+        if self._collectives_ready:
+            return True
+        if self._collectives_fallback:
+            return False
+        device = self._bootstrap_device()
+        shared = False
+        try:
+            local = self.runtime.get_collective_ipc_handle()
+            local_handle = torch.tensor(local, dtype=torch.int32, device=device)
+            handles = [
+                torch.empty(len(local), dtype=torch.int32, device=device)
+                for _ in range(self.group_size)
+            ]
+            dist.all_gather(handles, local_handle, self.group)
+            self.runtime.sync_collective_ipc_handles(
+                [h.tolist() for h in handles], self._active_ranks_list(device)
+            )
+            shared = bool(self.runtime.collectives_ready())
+        except Exception as e:
+            import warnings
+
+            warnings.warn(
+                f"[Rank {self.rank}] Failed to share the EP collective buffer: "
+                f"{e}. Falling back to the process group.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        agreed = torch.tensor([int(shared)], dtype=torch.int32, device=device)
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.group)
+        if not bool(agreed.item()):
+            self._collectives_fallback = True
+            return False
+        self._collectives_ready = True
+        return True
+
+    def _fallback_all_reduce(self, tensor: torch.Tensor, op: Any) -> None:
+        """The process group's all-reduce, staged through the host for a
+        CPU-only backend: gloo cannot reduce device tensors."""
+        try:
+            backend = dist.get_backend(self.group)
+        except Exception:
+            backend = None
+        if backend == "gloo" and tensor.device.type != "cpu":
+            staged = tensor.cpu()
+            dist.all_reduce(staged, op=op, group=self.group)
+            tensor.copy_(staged)
+        else:
+            dist.all_reduce(tensor, op=op, group=self.group)
 
     def destroy(self) -> None:
         self._require_elastic_runtime()
@@ -632,6 +850,10 @@ class Buffer:
 
     def connect(self, is_update: bool = False):
         device = self._bootstrap_device()
+        # Peer mappings are about to be remade, so the collective buffer has
+        # to be shared again before the next collective uses it.
+        self._collectives_ready = False
+        self._collectives_fallback = False
         ibgda_ready = True
         if self.device_type != "xpu" and is_update:
             ibgda_ready_tensor = torch.tensor(
